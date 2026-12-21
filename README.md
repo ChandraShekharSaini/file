@@ -62,6 +62,56 @@ FastAPI application (apps/api)
 5. Successful JSON responses use a common `{ "success": true, "data": ... }` envelope.
    File downloads, photos, and exports may return raw response bodies instead.
 
+### API call architecture
+
+```mermaid
+flowchart LR
+  subgraph Browser["Browser / PWA"]
+    Page["React feature page"]
+    Client["Axios client<br/>/api/v1 + credentials"]
+    Page --> Client
+  end
+
+  Proxy["Vite proxy in development<br/>or web-host rewrite"]
+
+  subgraph API["FastAPI application"]
+    Main["main.py<br/>middleware + errors"]
+    Routes["api/router.py<br/>mounts /api/v1"]
+    Feature["Feature router<br/>request / response schemas"]
+    Gate{"Endpoint requires<br/>a session?"}
+    Guard["Session + CSRF check<br/>role gate + row scope"]
+    Service["Domain service<br/>and query helpers"]
+    Main --> Routes --> Feature --> Gate
+    Gate -->|yes| Guard --> Service
+    Gate -->|public endpoint| Service
+  end
+
+  Session["SQLAlchemy request session"]
+  Database[("SQLite database")]
+  Audit["Audit service<br/>selected actions only"]
+  Notifications["Notification service<br/>after business commit"]
+  Push["Optional web push"]
+
+  Client --> Proxy --> Main
+  Service --> Session --> Database
+  Service -.->|same transaction| Audit
+  Audit --> Session
+  Service -.->|best effort| Notifications
+  Notifications --> Session
+  Notifications -.->|when configured| Push
+  Database --> Session --> Service
+  Service --> Feature
+  Feature --> Main
+  Main --> Client
+```
+
+For a protected write, FastAPI validates the request and its dependencies, including the
+session, CSRF token, and endpoint's minimum role. The service then checks access to the
+specific brand, sub-brand, or record. These checks are enforced by the API; the frontend
+route guard is for user experience and is not the security boundary. A route without an
+authentication dependency, such as public check-in, skips the session and role checks but
+still runs its own validation, rate limit, and business rules.
+
 ### Backend layers
 
 - **Routers** define HTTP paths, request parameters, status codes, and API response models.
@@ -142,6 +192,46 @@ creates the application. On the web side, start with the corresponding page unde
 The default duplicate window is 15 minutes. Public check-in rate limiting and login
 rate limiting are in-process, so the intended API deployment is a single process.
 
+```mermaid
+sequenceDiagram
+  actor Visitor
+  participant Web as React check-in form
+  participant API as FastAPI /leads
+  participant Service as Lead service
+  participant DB as SQLite
+  participant Notify as Notification service
+  participant Team as Team push device
+
+  Visitor->>Web: Open check-in page
+  Web->>API: GET /api/v1/public/sub-brands
+  API->>DB: Load active sub-brands and locations
+  DB-->>API: Options
+  API-->>Web: 200 { success, data }
+  Visitor->>Web: Enter details and submit
+  Web->>API: POST /api/v1/leads + Idempotency-Key
+  API->>API: Validate and apply public rate limit
+  API->>Service: Create check-in
+  Service->>DB: Check idempotency and recent duplicate
+  alt Retry or duplicate within configured window
+    DB-->>Service: Existing check-in
+    Service-->>API: Existing result; no second check-in
+    API-->>Web: 200 { success, data }
+  else New check-in
+    Service->>DB: Validate sub-brand and choose manager
+    Service->>DB: Insert lead + idempotency key + audit row
+    Service->>DB: Commit business change and audit together
+    Service->>Notify: Deliver notifications after commit
+    Notify->>DB: Save in-app notification(s)
+    opt Web push configured
+      Notify-->>Team: Best-effort web push
+    end
+    Service-->>API: Created check-in
+    API-->>Web: 201 { success, data }
+  end
+```
+
+The optional push message goes to subscribed team devices.
+
 ### Staff check-in and lead management
 
 Signed-in staff use `POST /api/v1/leads/staff` to record a check-in or phone enquiry. The
@@ -158,10 +248,34 @@ grant access to that record.
 2. The API sends the session token in an `HttpOnly` cookie. The database stores a hash of the
    token, not the raw cookie value. Passwords are hashed with Argon2.
 3. The response includes a CSRF token. The frontend keeps it in memory and sends it as
-   `X-CSRF-Token` on non-GET requests. The browser sends the cookie with API requests.
+   `X-CSRF-Token` on state-changing requests. The browser sends the cookie with API requests.
 4. On page reload, the frontend calls `GET /api/v1/auth/me` to restore the session.
 5. Logout deletes the session and expires the cookie. Password changes invalidate the
    user's other sessions.
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant Web as React app / Axios
+  participant API as FastAPI auth routes
+  participant Auth as Auth service
+  participant DB as SQLite
+
+  User->>Web: Submit email and password
+  Web->>API: POST /api/v1/auth/login
+  API->>Auth: Verify credentials and rate limit
+  Auth->>DB: Load user; create session and audit row
+  Auth->>DB: Commit session and successful-login audit
+  API-->>Web: 200 + HttpOnly session cookie + CSRF token
+  Web->>Web: Keep CSRF token in memory
+  User->>Web: Perform protected action
+  Web->>API: API request + cookie; CSRF header on non-GET
+  API->>DB: Hash cookie token; validate session, expiry, user status
+  API->>API: Validate CSRF on non-GET; apply role and row-scope checks
+  API->>DB: Run authorized operation
+  DB-->>API: Result
+  API-->>Web: Standard success or error response
+```
 
 ### Notifications
 
