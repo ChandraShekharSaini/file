@@ -12,6 +12,7 @@ stores application data in SQLite.
 - [Main workflows](#main-workflows)
 - [API overview](#api-overview)
 - [Roles and access control](#roles-and-access-control)
+- [Database architecture](#database-architecture)
 - [Database and migrations](#database-and-migrations)
 - [Local development](#local-development)
 - [Testing and linting](#testing-and-linting)
@@ -375,6 +376,161 @@ also hides a page or action.
 
 Unauthenticated access is limited to the public check-in experience and public sub-brand
 options. The exact allowed operations are defined by each router and service.
+
+## Database architecture
+
+The schema is managed with SQLAlchemy models. `apps/api/app/models.py` imports every model
+so Alembic and the test suite see the complete metadata. The diagram shows the main tables,
+their foreign-key relationships, and the supporting tables used by the application.
+
+```mermaid
+erDiagram
+  BRANDS {
+    uuid id PK
+    string name
+  }
+  BRAND_ADMINS {
+    uuid brand_id PK
+    uuid user_id PK
+  }
+  USERS {
+    uuid id PK
+    string email UK
+    string role
+    uuid brand_id FK
+    uuid sub_brand_id FK
+  }
+  SUB_BRANDS {
+    uuid id PK
+    uuid brand_id FK
+    uuid assigned_user_id FK
+    uuid last_assigned_user_id FK
+  }
+  SUB_BRAND_LOCATIONS {
+    uuid id PK
+    uuid sub_brand_id FK
+  }
+  EVENTS {
+    uuid id PK
+    uuid brand_id FK
+    uuid sub_brand_id FK
+    uuid created_by FK
+  }
+  LEAD_PHOTOS {
+    uuid id PK
+  }
+  LEADS {
+    uuid id PK
+    uuid brand_id FK
+    uuid sub_brand_id FK
+    uuid assigned_user_id FK
+    uuid created_by FK
+    uuid attended_by_id FK
+    uuid event_id FK
+    uuid photo_id FK
+  }
+  LEAD_PHONES {
+    uuid id PK
+    uuid lead_id FK
+  }
+  LEAD_VISITS {
+    uuid id PK
+    uuid lead_id FK
+    uuid attended_by_id FK
+    uuid recorded_by_id FK
+  }
+  LEAD_FILES {
+    uuid id PK
+    uuid lead_id FK
+    uuid uploaded_by FK
+  }
+  IDEMPOTENCY_KEYS {
+    uuid id PK
+    string key UK
+    uuid lead_id FK
+  }
+  AUTH_SESSIONS {
+    uuid id PK
+    uuid user_id FK
+    string token_hash UK
+  }
+  NOTIFICATIONS {
+    uuid id PK
+    uuid user_id FK
+    uuid lead_id FK
+  }
+  PUSH_SUBSCRIPTIONS {
+    uuid id PK
+    uuid user_id FK
+    string endpoint UK
+  }
+  AUDIT_LOGS {
+    uuid id PK
+    uuid user_id FK
+    string entity_type
+    uuid entity_id
+  }
+
+  BRANDS ||--o{ SUB_BRANDS : contains
+  BRANDS ||--o{ EVENTS : scopes
+  BRANDS ||--o{ LEADS : scopes
+  BRANDS o|--o{ USERS : direct_brand
+  BRANDS ||--o{ BRAND_ADMINS : admin_link
+  USERS ||--o{ BRAND_ADMINS : admin_link
+  USERS ||--o{ SUB_BRANDS : owns
+  USERS o|--o{ SUB_BRANDS : assignment_cursor
+  SUB_BRANDS o|--o{ USERS : manager_membership
+  SUB_BRANDS ||--o{ SUB_BRAND_LOCATIONS : has_locations
+  SUB_BRANDS ||--o{ EVENTS : has_events
+  SUB_BRANDS ||--o{ LEADS : has_leads
+  USERS ||--o{ EVENTS : creates
+  USERS ||--o{ LEADS : assigned_manager
+  USERS o|--o{ LEADS : creates
+  USERS o|--o{ LEADS : last_attendant
+  EVENTS o|--o{ LEADS : optional_event
+  LEAD_PHOTOS o|--o{ LEADS : optional_photo
+  LEADS ||--o{ LEAD_PHONES : extra_numbers
+  LEADS ||--o{ LEAD_VISITS : visit_history
+  USERS ||--o{ LEAD_VISITS : attends
+  USERS ||--o{ LEAD_VISITS : records
+  LEADS ||--o{ LEAD_FILES : attachments
+  USERS ||--o{ LEAD_FILES : uploads
+  LEADS ||--o{ IDEMPOTENCY_KEYS : request_replay
+  USERS ||--o{ AUTH_SESSIONS : sessions
+  USERS ||--o{ NOTIFICATIONS : receives
+  LEADS o|--o{ NOTIFICATIONS : optional_lead
+  USERS ||--o{ PUSH_SUBSCRIPTIONS : devices
+  USERS o|--o{ AUDIT_LOGS : actor
+```
+
+### How to read the schema
+
+- **Organization and tenancy:** a brand contains sub-brands; sub-brands have locations.
+  Brand admins are associated through the many-to-many `brand_admins` table. A sub-brand
+  has an owner (`assigned_user_id`) and an optional assignment-rotation cursor. Managers
+  can be associated with a sub-brand through `users.sub_brand_id`.
+- **Check-ins and follow-up:** `leads` is the central enquiry/check-in record. It stores
+  brand and sub-brand IDs, the assigned manager, and optional creator, event, photo, and
+  latest-attendant references. Public check-ins have no `created_by` user. `lead_visits`
+  is the visit history; `lead_phones` holds extra numbers; `lead_files` stores uploaded
+  file bytes and `lead_photos` stores uploaded photos.
+- **Safe request retries:** `idempotency_keys` has a unique key and points to the lead
+  created for that request, allowing the API to return the same result for a retried
+  submission instead of creating another record.
+- **Authentication and notifications:** `auth_sessions` stores a hash of the session
+  cookie token, not the raw token. `notifications` stores the in-app feed; a
+  `push_subscriptions` row represents a browser/device opted in to web push.
+- **Auditing:** `audit_logs.user_id` identifies the actor when one exists. `entity_type`
+  and `entity_id` form a polymorphic reference, so `entity_id` intentionally has no
+  foreign key to one particular business table.
+- **Tenant keys on leads and events:** these records keep their `brand_id` and
+  `sub_brand_id` references so queries and access checks can scope data to the correct
+  organization.
+
+Foreign-key delete behavior is intentional: some dependent data cascades (for example,
+extra lead phone rows), while audit actors can be cleared without deleting the log.
+Several business records use restrictive references so users cannot silently delete
+entities still referenced by check-ins or events.
 
 ## Database and migrations
 
