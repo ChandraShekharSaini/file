@@ -1,0 +1,17 @@
+{
+  "name": "check-in",
+  "private": true,
+  "workspaces": ["apps/*"],
+  "scripts": {
+    "dev": "concurrently -n api,web -c blue,green \"npm run dev:api\" \"npm run dev:web\"",
+    "dev:api": "npm run dev --workspace @check-in/api",
+    "dev:web": "npm run dev --workspace @check-in/web",
+    "build": "npm run build --workspace @check-in/web",
+    "test": "npm run test --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "db:migrate": "npm run migrate --workspace @check-in/api"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

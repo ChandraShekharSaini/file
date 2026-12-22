@@ -1,0 +1,11 @@
+{
+  "name": "@check-in/api",
+  "private": true,
+  "version": "0.0.0",
+  "scripts": {
+    "dev": "uv run uvicorn app.main:app --reload --port 8000",
+    "migrate": "uv run alembic upgrade head",
+    "test": "uv run pytest",
+    "lint": "uv run ruff check ."
+  }
+}

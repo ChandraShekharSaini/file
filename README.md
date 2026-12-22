@@ -12,6 +12,7 @@ stores application data in SQLite.
 - [Main workflows](#main-workflows)
 - [API overview](#api-overview)
 - [Roles and access control](#roles-and-access-control)
+- [Database architecture](#database-architecture)
 - [Database and migrations](#database-and-migrations)
 - [Local development](#local-development)
 - [Testing and linting](#testing-and-linting)
@@ -61,6 +62,56 @@ FastAPI application (apps/api)
    Errors are returned using the common error envelope.
 5. Successful JSON responses use a common `{ "success": true, "data": ... }` envelope.
    File downloads, photos, and exports may return raw response bodies instead.
+
+### API call architecture
+
+```mermaid
+flowchart LR
+  subgraph Browser["Browser / PWA"]
+    Page["React feature page"]
+    Client["Axios client<br/>/api/v1 + credentials"]
+    Page --> Client
+  end
+
+  Proxy["Vite proxy in development<br/>or web-host rewrite"]
+
+  subgraph API["FastAPI application"]
+    Main["main.py<br/>middleware + errors"]
+    Routes["api/router.py<br/>mounts /api/v1"]
+    Feature["Feature router<br/>request / response schemas"]
+    Gate{"Endpoint requires<br/>a session?"}
+    Guard["Session + CSRF check<br/>role gate + row scope"]
+    Service["Domain service<br/>and query helpers"]
+    Main --> Routes --> Feature --> Gate
+    Gate -->|yes| Guard --> Service
+    Gate -->|public endpoint| Service
+  end
+
+  Session["SQLAlchemy request session"]
+  Database[("SQLite database")]
+  Audit["Audit service<br/>selected actions only"]
+  Notifications["Notification service<br/>after business commit"]
+  Push["Optional web push"]
+
+  Client --> Proxy --> Main
+  Service --> Session --> Database
+  Service -.->|same transaction| Audit
+  Audit --> Session
+  Service -.->|best effort| Notifications
+  Notifications --> Session
+  Notifications -.->|when configured| Push
+  Database --> Session --> Service
+  Service --> Feature
+  Feature --> Main
+  Main --> Client
+```
+
+For a protected write, FastAPI validates the request and its dependencies, including the
+session, CSRF token, and endpoint's minimum role. The service then checks access to the
+specific brand, sub-brand, or record. These checks are enforced by the API; the frontend
+route guard is for user experience and is not the security boundary. A route without an
+authentication dependency, such as public check-in, skips the session and role checks but
+still runs its own validation, rate limit, and business rules.
 
 ### Backend layers
 
@@ -142,6 +193,46 @@ creates the application. On the web side, start with the corresponding page unde
 The default duplicate window is 15 minutes. Public check-in rate limiting and login
 rate limiting are in-process, so the intended API deployment is a single process.
 
+```mermaid
+sequenceDiagram
+  actor Visitor
+  participant Web as React check-in form
+  participant API as FastAPI /leads
+  participant Service as Lead service
+  participant DB as SQLite
+  participant Notify as Notification service
+  participant Team as Team push device
+
+  Visitor->>Web: Open check-in page
+  Web->>API: GET /api/v1/public/sub-brands
+  API->>DB: Load active sub-brands and locations
+  DB-->>API: Options
+  API-->>Web: 200 { success, data }
+  Visitor->>Web: Enter details and submit
+  Web->>API: POST /api/v1/leads + Idempotency-Key
+  API->>API: Validate and apply public rate limit
+  API->>Service: Create check-in
+  Service->>DB: Check idempotency and recent duplicate
+  alt Retry or duplicate within configured window
+    DB-->>Service: Existing check-in
+    Service-->>API: Existing result; no second check-in
+    API-->>Web: 200 { success, data }
+  else New check-in
+    Service->>DB: Validate sub-brand and choose manager
+    Service->>DB: Insert lead + idempotency key + audit row
+    Service->>DB: Commit business change and audit together
+    Service->>Notify: Deliver notifications after commit
+    Notify->>DB: Save in-app notification(s)
+    opt Web push configured
+      Notify-->>Team: Best-effort web push
+    end
+    Service-->>API: Created check-in
+    API-->>Web: 201 { success, data }
+  end
+```
+
+The optional push message goes to subscribed team devices.
+
 ### Staff check-in and lead management
 
 Signed-in staff use `POST /api/v1/leads/staff` to record a check-in or phone enquiry. The
@@ -158,10 +249,34 @@ grant access to that record.
 2. The API sends the session token in an `HttpOnly` cookie. The database stores a hash of the
    token, not the raw cookie value. Passwords are hashed with Argon2.
 3. The response includes a CSRF token. The frontend keeps it in memory and sends it as
-   `X-CSRF-Token` on non-GET requests. The browser sends the cookie with API requests.
+   `X-CSRF-Token` on state-changing requests. The browser sends the cookie with API requests.
 4. On page reload, the frontend calls `GET /api/v1/auth/me` to restore the session.
 5. Logout deletes the session and expires the cookie. Password changes invalidate the
    user's other sessions.
+
+```mermaid
+sequenceDiagram
+  actor User
+  participant Web as React app / Axios
+  participant API as FastAPI auth routes
+  participant Auth as Auth service
+  participant DB as SQLite
+
+  User->>Web: Submit email and password
+  Web->>API: POST /api/v1/auth/login
+  API->>Auth: Verify credentials and rate limit
+  Auth->>DB: Load user; create session and audit row
+  Auth->>DB: Commit session and successful-login audit
+  API-->>Web: 200 + HttpOnly session cookie + CSRF token
+  Web->>Web: Keep CSRF token in memory
+  User->>Web: Perform protected action
+  Web->>API: API request + cookie; CSRF header on non-GET
+  API->>DB: Hash cookie token; validate session, expiry, user status
+  API->>API: Validate CSRF on non-GET; apply role and row-scope checks
+  API->>DB: Run authorized operation
+  DB-->>API: Result
+  API-->>Web: Standard success or error response
+```
 
 ### Notifications
 
@@ -261,6 +376,161 @@ also hides a page or action.
 
 Unauthenticated access is limited to the public check-in experience and public sub-brand
 options. The exact allowed operations are defined by each router and service.
+
+## Database architecture
+
+The schema is managed with SQLAlchemy models. `apps/api/app/models.py` imports every model
+so Alembic and the test suite see the complete metadata. The diagram shows the main tables,
+their foreign-key relationships, and the supporting tables used by the application.
+
+```mermaid
+erDiagram
+  BRANDS {
+    uuid id PK
+    string name
+  }
+  BRAND_ADMINS {
+    uuid brand_id PK
+    uuid user_id PK
+  }
+  USERS {
+    uuid id PK
+    string email UK
+    string role
+    uuid brand_id FK
+    uuid sub_brand_id FK
+  }
+  SUB_BRANDS {
+    uuid id PK
+    uuid brand_id FK
+    uuid assigned_user_id FK
+    uuid last_assigned_user_id FK
+  }
+  SUB_BRAND_LOCATIONS {
+    uuid id PK
+    uuid sub_brand_id FK
+  }
+  EVENTS {
+    uuid id PK
+    uuid brand_id FK
+    uuid sub_brand_id FK
+    uuid created_by FK
+  }
+  LEAD_PHOTOS {
+    uuid id PK
+  }
+  LEADS {
+    uuid id PK
+    uuid brand_id FK
+    uuid sub_brand_id FK
+    uuid assigned_user_id FK
+    uuid created_by FK
+    uuid attended_by_id FK
+    uuid event_id FK
+    uuid photo_id FK
+  }
+  LEAD_PHONES {
+    uuid id PK
+    uuid lead_id FK
+  }
+  LEAD_VISITS {
+    uuid id PK
+    uuid lead_id FK
+    uuid attended_by_id FK
+    uuid recorded_by_id FK
+  }
+  LEAD_FILES {
+    uuid id PK
+    uuid lead_id FK
+    uuid uploaded_by FK
+  }
+  IDEMPOTENCY_KEYS {
+    uuid id PK
+    string key UK
+    uuid lead_id FK
+  }
+  AUTH_SESSIONS {
+    uuid id PK
+    uuid user_id FK
+    string token_hash UK
+  }
+  NOTIFICATIONS {
+    uuid id PK
+    uuid user_id FK
+    uuid lead_id FK
+  }
+  PUSH_SUBSCRIPTIONS {
+    uuid id PK
+    uuid user_id FK
+    string endpoint UK
+  }
+  AUDIT_LOGS {
+    uuid id PK
+    uuid user_id FK
+    string entity_type
+    uuid entity_id
+  }
+
+  BRANDS ||--o{ SUB_BRANDS : contains
+  BRANDS ||--o{ EVENTS : scopes
+  BRANDS ||--o{ LEADS : scopes
+  BRANDS o|--o{ USERS : direct_brand
+  BRANDS ||--o{ BRAND_ADMINS : admin_link
+  USERS ||--o{ BRAND_ADMINS : admin_link
+  USERS ||--o{ SUB_BRANDS : owns
+  USERS o|--o{ SUB_BRANDS : assignment_cursor
+  SUB_BRANDS o|--o{ USERS : manager_membership
+  SUB_BRANDS ||--o{ SUB_BRAND_LOCATIONS : has_locations
+  SUB_BRANDS ||--o{ EVENTS : has_events
+  SUB_BRANDS ||--o{ LEADS : has_leads
+  USERS ||--o{ EVENTS : creates
+  USERS ||--o{ LEADS : assigned_manager
+  USERS o|--o{ LEADS : creates
+  USERS o|--o{ LEADS : last_attendant
+  EVENTS o|--o{ LEADS : optional_event
+  LEAD_PHOTOS o|--o{ LEADS : optional_photo
+  LEADS ||--o{ LEAD_PHONES : extra_numbers
+  LEADS ||--o{ LEAD_VISITS : visit_history
+  USERS ||--o{ LEAD_VISITS : attends
+  USERS ||--o{ LEAD_VISITS : records
+  LEADS ||--o{ LEAD_FILES : attachments
+  USERS ||--o{ LEAD_FILES : uploads
+  LEADS ||--o{ IDEMPOTENCY_KEYS : request_replay
+  USERS ||--o{ AUTH_SESSIONS : sessions
+  USERS ||--o{ NOTIFICATIONS : receives
+  LEADS o|--o{ NOTIFICATIONS : optional_lead
+  USERS ||--o{ PUSH_SUBSCRIPTIONS : devices
+  USERS o|--o{ AUDIT_LOGS : actor
+```
+
+### How to read the schema
+
+- **Organization and tenancy:** a brand contains sub-brands; sub-brands have locations.
+  Brand admins are associated through the many-to-many `brand_admins` table. A sub-brand
+  has an owner (`assigned_user_id`) and an optional assignment-rotation cursor. Managers
+  can be associated with a sub-brand through `users.sub_brand_id`.
+- **Check-ins and follow-up:** `leads` is the central enquiry/check-in record. It stores
+  brand and sub-brand IDs, the assigned manager, and optional creator, event, photo, and
+  latest-attendant references. Public check-ins have no `created_by` user. `lead_visits`
+  is the visit history; `lead_phones` holds extra numbers; `lead_files` stores uploaded
+  file bytes and `lead_photos` stores uploaded photos.
+- **Safe request retries:** `idempotency_keys` has a unique key and points to the lead
+  created for that request, allowing the API to return the same result for a retried
+  submission instead of creating another record.
+- **Authentication and notifications:** `auth_sessions` stores a hash of the session
+  cookie token, not the raw token. `notifications` stores the in-app feed; a
+  `push_subscriptions` row represents a browser/device opted in to web push.
+- **Auditing:** `audit_logs.user_id` identifies the actor when one exists. `entity_type`
+  and `entity_id` form a polymorphic reference, so `entity_id` intentionally has no
+  foreign key to one particular business table.
+- **Tenant keys on leads and events:** these records keep their `brand_id` and
+  `sub_brand_id` references so queries and access checks can scope data to the correct
+  organization.
+
+Foreign-key delete behavior is intentional: some dependent data cascades (for example,
+extra lead phone rows), while audit actors can be cleared without deleting the log.
+Several business records use restrictive references so users cannot silently delete
+entities still referenced by check-ins or events.
 
 ## Database and migrations
 
