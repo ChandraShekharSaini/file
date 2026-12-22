@@ -2,6 +2,8 @@
 
 This repository contains a full-stack visitor and lead check-in system.
 
+For a guided tour of the code, end-to-end request flows, data model, permissions, and change checklist, see the [Architecture and code-reading guide](docs/ARCHITECTURE.md).
+
 - **Web application:** React 19 + TypeScript + Vite
 - **API:** FastAPI + SQLAlchemy
 - **Database:** SQLite by default, PostgreSQL-compatible through `DATABASE_URL`
